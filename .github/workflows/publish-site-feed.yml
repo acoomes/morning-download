@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "briefs/**"
+      - "site/briefs.json"
+      - ".github/actions/publish-feed/**"
       - ".github/scripts/generate-site-feed.mjs"
       - ".github/workflows/publish-site-feed.yml"
   workflow_dispatch:
@@ -42,121 +44,33 @@ jobs:
         with:
           node-version: 22
 
-      - name: Generate the public briefing feed
-        run: node .github/scripts/generate-site-feed.mjs
-
-      - name: Commit the feed to a protected update branch
-        id: commit
-        run: |
-          if git ls-files --error-unmatch site/briefs.json >/dev/null 2>&1 && git diff --quiet -- site/briefs.json; then
-            echo "The published feed is already current."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # A scheduled run that finds work to do means a merge never published.
-          # Only flag it once the change is old enough that the normal dispatch
-          # should already have landed, so the ordinary race with an in-flight
-          # dispatch does not raise a false alarm.
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            age=$(( $(date +%s) - $(git log -1 --format=%ct -- briefs/) ))
-            if [ "$age" -gt 900 ]; then
-              echo "::warning title=Missed feed publish::site/briefs.json was stale on a scheduled check, $((age / 60)) minutes after the last briefing change, so that merge never published. Repairing it now. Check the finalize job of the most recently merged pull request."
-              {
-                echo "### Missed feed publish repaired"
-                echo "The feed was $((age / 60)) minutes behind \`briefs/\` on a scheduled check, which means a merged pull request never published it. This run publishes it now."
-              } >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-
-          branch="automation/site-feed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          git switch -c "$branch"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add site/briefs.json
-          git commit -m "chore: refresh website briefing feed [skip ci]"
-          git push origin "HEAD:refs/heads/$branch"
-
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Merge the deterministic feed update through branch protection
-        if: steps.commit.outputs.changed == 'true'
-        uses: actions/github-script@v7
-        env:
-          FEED_BRANCH: ${{ steps.commit.outputs.branch }}
-          FEED_HEAD_SHA: ${{ steps.commit.outputs.head_sha }}
+      - uses: ./.github/actions/publish-feed
         with:
-          script: |
-            const { owner, repo } = context.repo;
-            const branch = process.env.FEED_BRANCH;
-            const headSha = process.env.FEED_HEAD_SHA;
+          pass: first
 
-            const { data: baseBranch } = await github.rest.repos.getBranch({
-              owner,
-              repo,
-              branch: "main",
-            });
-            // The repository's required `review` check is app-bound to
-            // GitHub Actions (app 15368). A runtime comparison below keeps
-            // this deterministic publisher fail-closed if that rule changes.
-            const githubActionsAppId = 15368;
-            const requiredReview = baseBranch.protection?.required_status_checks?.checks
-              ?.find((check) => check.context === "review");
-            if (requiredReview?.app_id !== githubActionsAppId) {
-              core.setFailed(
-                "The protected main branch is not using the expected GitHub Actions review check.",
-              );
-              return;
-            }
+      # Check the actual contents after publication, including a no-op run.
+      # A newer briefing can land even between the last PR read and the merge.
+      - name: Verify the feed on latest main
+        id: verify
+        run: |
+          git fetch origin main
+          git switch --detach FETCH_HEAD
+          node .github/scripts/generate-site-feed.mjs
+          git add site/briefs.json
+          if ! git diff --cached --quiet -- site/briefs.json; then
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
 
-            const { data: generatedReview } = await github.rest.checks.create({
-              owner,
-              repo,
-              name: "review",
-              head_sha: headSha,
-              status: "completed",
-              conclusion: "success",
-              output: {
-                title: "Generated feed matches reviewed briefing source",
-                summary: "The deterministic feed generator completed successfully for content already merged to main.",
-              },
-            });
-            if (
-              generatedReview.app?.id !== githubActionsAppId ||
-              generatedReview.app?.slug !== "github-actions"
-            ) {
-              core.setFailed(
-                "The generated review check was not created by the GitHub Actions App.",
-              );
-              return;
-            }
+      - uses: ./.github/actions/publish-feed
+        if: steps.verify.outputs.rebuild == 'true'
+        with:
+          pass: second
 
-            const { data: pull } = await github.rest.pulls.create({
-              owner,
-              repo,
-              title: "Refresh website briefing feed",
-              head: branch,
-              base: "main",
-              body: "Automated deterministic refresh of `site/briefs.json` from briefing Markdown already reviewed and merged to `main`.",
-            });
-
-            const merge = await github.rest.pulls.merge({
-              owner,
-              repo,
-              pull_number: pull.number,
-              sha: headSha,
-              merge_method: "squash",
-              commit_title: `Refresh website briefing feed (#${pull.number})`,
-            });
-            if (!merge.data.merged) {
-              core.setFailed(merge.data.message || "GitHub declined the feed update merge.");
-              return;
-            }
-
-            await github.rest.git.deleteRef({
-              owner,
-              repo,
-              ref: `heads/${branch}`,
-            }).catch((error) => core.info(`Branch cleanup was skipped: ${error.message}`));
+      - name: Confirm the rebuilt feed matches main
+        if: steps.verify.outputs.rebuild == 'true'
+        run: |
+          git fetch origin main
+          git switch --detach FETCH_HEAD
+          node .github/scripts/generate-site-feed.mjs
+          git add site/briefs.json
+          git diff --cached --exit-code --stat -- site/briefs.json
