@@ -88,7 +88,7 @@ DELIVERY:
 
 Create a new page titled "Morning Download — [today's date, e.g. March 31, 2026]" as a child page under the Notion page with ID 334a18e3-0b0d-81a1-a86a-cd04bc99725d. Use the 📰 icon. Format the briefing using clean Markdown with headers for each section. Include per-story source paragraphs and the full list of sources at the bottom.
 
-Finally, commit the briefing to the repository as a new markdown file in a new branch, push the changes, then open a PR.
+On a new branch, save the briefing as Markdown and run `node .github/scripts/generate-site-feed.mjs` from the repository root. Confirm the new edition appears in `site/briefs.json`. Commit both files together, push, and open a PR. Regenerate and include the feed after every briefing correction as well.
 
 ---
 
