@@ -28,3 +28,9 @@ Some days include additional editions (e.g., `2026-04-06-evening.md`).
 ## Pull request review automation
 
 Codex reviews pull requests through the repository's native Codex integration, so reviews consume the linked ChatGPT plan's Code Review allowance rather than OpenAI API credits. The `Codex plan review and auto-merge` workflow waits for that native review on the exact pull request head. Every correction push starts a polling gate through GitHub's `synchronize` event, including during this workflow's one-time rollout. If that rollout run expires before its review arrives, close and reopen the PR to restart the same exact-head gate without changing the commit or overriding branch protection. After the workflow is present on the default branch, a trusted `@codex review` request and the resulting native Codex event restart an expired gate automatically. Review requests and clean results are tied to the exact commit SHA. The workflow never calls the OpenAI API and authenticates only with GitHub's scoped `GITHUB_TOKEN`. A clean, unchanged head is squash-merged automatically only after every status check required by `main` branch protection exists and passes; the workflow fails closed when Codex reports a P0/P1 concern or branch protection has no required checks.
+
+## Website feed publication
+
+A briefing PR can contain Markdown alone. After the merge, GitHub Actions generates `site/briefs.json` from `main` and opens a protected feed update only if the file differs. It retries a transient “Base branch was modified” response on the same PR. If the source moves, the publisher checks the latest content and rebuilds once if needed.
+
+The hourly check uses the same process. If verification still fails, inspect the [publish runs](https://github.com/acoomes/morning-download/actions/workflows/publish-site-feed.yml) and rerun the publisher on `main` after resolving the reported error.
