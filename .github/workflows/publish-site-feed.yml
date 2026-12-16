@@ -79,6 +79,7 @@ jobs:
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$(git rev-parse HEAD^)" >> "$GITHUB_OUTPUT"
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Merge the deterministic feed update through branch protection
@@ -86,6 +87,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           FEED_BRANCH: ${{ steps.commit.outputs.branch }}
+          SOURCE_SHA: ${{ steps.commit.outputs.source_sha }}
           FEED_HEAD_SHA: ${{ steps.commit.outputs.head_sha }}
         with:
           script: |
@@ -142,17 +144,32 @@ jobs:
               body: "Automated deterministic refresh of `site/briefs.json` from briefing Markdown already reviewed and merged to `main`.",
             });
 
-            const merge = await github.rest.pulls.merge({
-              owner,
-              repo,
-              pull_number: pull.number,
-              sha: headSha,
-              merge_method: "squash",
-              commit_title: `Refresh website briefing feed (#${pull.number})`,
-            });
-            if (!merge.data.merged) {
-              core.setFailed(merge.data.message || "GitHub declined the feed update merge.");
-              return;
+            // GitHub can report a modified base just after opening a PR (#351).
+            // Retry only that response, and only for the original source and feed.
+            const delays = [2000, 5000, 10000, 20000];
+            const request = { owner, repo, pull_number: pull.number };
+            for (let attempt = 0; ; attempt++) {
+              const { data: current } = await github.rest.pulls.get(request);
+              if (current.state !== "open" || current.head.sha !== headSha ||
+                  current.base.ref !== "main" || current.base.sha !== process.env.SOURCE_SHA) {
+                throw new Error("Feed PR or source changed. Regenerate from current main.");
+              }
+              try {
+                const { data } = await github.rest.pulls.merge({
+                  ...request,
+                  sha: headSha,
+                  merge_method: "squash",
+                  commit_title: `Refresh website briefing feed (#${pull.number})`,
+                });
+                if (!data.merged) throw new Error(data.message || "Feed merge declined.");
+                break;
+              } catch (error) {
+                const baseRace = error.status === 405 &&
+                  /^Base branch was modified\b/i.test(error.response?.data?.message || error.message);
+                if (!baseRace || attempt >= delays.length) throw error;
+                core.warning(`GitHub reported a base change on #${pull.number}. Rechecking in ${delays[attempt]}ms.`);
+                await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+              }
             }
 
             await github.rest.git.deleteRef({
