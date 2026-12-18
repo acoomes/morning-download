@@ -24,15 +24,6 @@ on:
         required: true
         type: string
 
-concurrency:
-  group: >-
-    ${{
-      (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
-      format('codex-plan-review-{0}', github.event.pull_request.number || inputs.pull_number) ||
-      format('codex-plan-retrigger-{0}', github.run_id)
-    }}
-  cancel-in-progress: true
-
 jobs:
   retrigger:
     if: >-
@@ -128,6 +119,11 @@ jobs:
             core.info(`Resumed the gate for pull request #${pull_number} at ${pr.head.sha}.`);
 
   review:
+    # Supersede polling only. Cancelling the whole workflow can interrupt
+    # an accepted merge before GitHub reports it as merged (#356).
+    concurrency:
+      group: codex-plan-review-${{ github.event.pull_request.number || inputs.pull_number || github.run_id }}
+      cancel-in-progress: true
     # Keep this job's check-run name distinct from the protected `review`
     # check created below. A native Codex result retriggers this workflow and
     # cancels the original polling run; if both checks share a name, GitHub
@@ -143,6 +139,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
+      publish_only: ${{ steps.review-gate.outputs.publish_only }}
       should_finalize: ${{ steps.review-gate.outputs.should_finalize }}
     permissions:
       checks: write
@@ -185,7 +182,14 @@ jobs:
               pull_number,
             });
             if (initial.state !== "open") {
-              core.info("The pull request is already closed; nothing to review or finalize.");
+              // A late dispatch can recover a missed handoff. Finalize
+              // rechecks the merge and skips the merge API for this head.
+              if (isDispatch && initial.merged && initial.head.sha === reviewedHead &&
+                  initial.base.ref === "main" && initial.head.repo?.full_name === `${owner}/${repo}`) {
+                core.setOutput("should_finalize", "true");
+                core.setOutput("publish_only", "true");
+                core.info("Already merged at the requested head. Recheck publication.");
+              }
               return;
             }
             if (initial.draft || initial.head.sha !== reviewedHead) {
@@ -277,10 +281,11 @@ jobs:
                 current.merged &&
                 current.head.sha === reviewedHead
               ) {
+                core.setOutput("publish_only", "true");
                 await finish(
                   "success",
                   `Pull request #${pull_number} already merged this clean exact head.`,
-                  false,
+                  isDispatch && current.base.ref === "main" && current.head.repo?.full_name === `${owner}/${repo}`,
                 );
                 return;
               }
@@ -383,6 +388,11 @@ jobs:
             );
 
   finalize:
+    # Let an in-flight merge finish its publish dispatch before another
+    # controller for this PR can finalize.
+    concurrency:
+      group: codex-plan-finalize-${{ github.event.pull_request.number || inputs.pull_number || github.run_id }}
+      cancel-in-progress: false
     needs: review
     if: >-
       needs.review.result == 'success' &&
@@ -401,6 +411,7 @@ jobs:
       REVIEWED_HEAD: ${{ github.event.pull_request.head.sha || inputs.head_sha }}
     steps:
       - name: Merge the unchanged clean head after all required checks pass
+        if: needs.review.outputs.publish_only != 'true'
         uses: actions/github-script@v7
         with:
           script: |
@@ -549,15 +560,8 @@ jobs:
 
             core.info(`Squash-merged pull request #${pull_number} at ${reviewedHead}.`);
 
-      # Publishing runs as its own `always()` step so that cancelling this job
-      # cannot strand a merge. With cancel-in-progress, a newer run in the same
-      # concurrency group can cancel this job in the instant between the merge
-      # above and a dispatch placed after it: the pull request merges, the feed
-      # never publishes, and the run ends "cancelled", not red. That is what
-      # happened to #222 on 2026-09-20 (merged 14:09:11, job cancelled 14:09:12).
-      # Re-reading the merge state here also covers the two "already merged by a
-      # concurrent clean run" exits above, which return before publishing.
-      # publish-site-feed is idempotent, so a redundant dispatch is harmless.
+      # Re-read the merge even on a retry or cancellation. Duplicate
+      # dispatches are safe because the publisher checks the current feed.
       - name: Publish the site feed for the merged pull request
         if: always()
         uses: actions/github-script@v7
@@ -596,7 +600,7 @@ jobs:
       # Failure here never fails the job: every API error becomes a warning.
       - name: Check whether the merged head branch can be deleted
         id: branch_cleanup
-        if: always()
+        if: always() && needs.review.outputs.publish_only != 'true'
         uses: actions/github-script@v7
         with:
           script: |
